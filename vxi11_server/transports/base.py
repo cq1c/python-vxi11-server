@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import enum
 import re
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -115,57 +114,3 @@ def listen_host_for_source(source_host: str) -> str:
     if host == 'localhost' or host.startswith('127.'):
         return '127.0.0.1'
     return ''
-
-
-class RelayClient(ABC):
-    """A connection to the upstream real instrument.
-
-    Each transport provides a concrete implementation. Sources call
-    :meth:`open` once per session, then a sequence of
-    :meth:`write_raw` / :meth:`read_raw` pairs, and finally :meth:`close`.
-    Implementations must be safe to use from a single thread; the source
-    layer serialises calls.
-    """
-
-    @abstractmethod
-    def open(self) -> None: ...
-
-    @abstractmethod
-    def close(self) -> None: ...
-
-    @abstractmethod
-    def write_raw(self, data: bytes) -> None: ...
-
-    @abstractmethod
-    def read_raw(self, max_size: int = -1) -> bytes: ...
-
-    def device_clear(self) -> None:
-        """Send a device clear to the upstream instrument.
-
-        Default is a no-op for transports without an out-of-band clear
-        (e.g. raw TCP SOCKET). VXI-11 and HiSLIP override this.
-        """
-        return None
-
-
-TargetFactory = Callable[[], RelayClient]
-
-
-class RelaySource(ABC):
-    """Local server endpoint that exposes the relay to client tools."""
-
-    def __init__(
-        self,
-        info: AddressInfo,
-        target_factory: TargetFactory,
-        log: Optional[LogSink] = None,
-    ) -> None:
-        self.info = info
-        self.target_factory = target_factory
-        self.log: LogSink = log or _silent_log
-
-    @abstractmethod
-    def start(self) -> None: ...
-
-    @abstractmethod
-    def stop(self) -> None: ...

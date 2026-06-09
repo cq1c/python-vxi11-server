@@ -1,14 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import {
-  ArrowDown,
-  CaretRight,
-  Delete,
-  QuestionFilled,
-  Setting,
-  VideoPause,
-} from '@element-plus/icons-vue'
+import { CaretRight, Delete, VideoPause } from '@element-plus/icons-vue'
 
 interface ApiResult {
   ok: boolean
@@ -17,43 +10,34 @@ interface ApiResult {
 
 interface PortField {
   enabled: boolean
-  port: number
+  source_port: number
+  target_port: number
 }
 
-interface EndpointConfig {
-  host: string
+interface MappingConfig {
+  source_host: string
+  target_host: string
   vxi11: boolean
   hislip: PortField
   socket: PortField
 }
 
-interface AppSettings {
-  same_protocol_direct: boolean
-}
-
 type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR'
 
 interface PyApi {
-  start_mapping: (source: EndpointConfig, target: EndpointConfig) => Promise<ApiResult>
+  start_mapping: (config: MappingConfig) => Promise<ApiResult>
   stop_mapping: () => Promise<ApiResult>
   get_status: () => Promise<{
     running: boolean
-    source: EndpointConfig | null
-    target: EndpointConfig | null
+    config: MappingConfig | null
     log_level?: LogLevel
-    settings?: AppSettings
   }>
-  get_default_endpoints: () => Promise<{ source: EndpointConfig; target: EndpointConfig }>
+  get_default_config: () => Promise<MappingConfig>
   get_persisted_state: () => Promise<{
-    source: EndpointConfig | null
-    target: EndpointConfig | null
+    config: MappingConfig | null
     log_level: LogLevel
-    settings?: AppSettings
   }>
   set_log_level: (level: LogLevel) => Promise<ApiResult & { level?: LogLevel }>
-  update_settings: (
-    patch: Partial<AppSettings>,
-  ) => Promise<ApiResult & { settings?: AppSettings }>
 }
 
 interface LogEntry {
@@ -63,32 +47,26 @@ interface LogEntry {
 }
 
 const STORAGE_KEYS = {
-  // v2: structured config replaces VISA strings. Older keys are abandoned.
-  form: 'visa-mapping-form-v2',
+  // v3: merged single-protocol-set config (direct-only build).
+  form: 'visa-mapping-form-v3',
   logs: 'visa-mapping-logs',
-  settings: 'visa-mapping-settings-v1',
 } as const
 
-const DEFAULT_SETTINGS: AppSettings = {
-  same_protocol_direct: false,
-}
 const MAX_LOGS = 1000
 const HISLIP_DEFAULT_PORT = 4880
 const SOCKET_DEFAULT_PORT = 5025
 
-function makeDefault(host: string): EndpointConfig {
+function makeDefault(sourceHost: string, targetHost: string): MappingConfig {
   return {
-    host,
+    source_host: sourceHost,
+    target_host: targetHost,
     vxi11: true,
-    hislip: { enabled: true, port: HISLIP_DEFAULT_PORT },
-    socket: { enabled: true, port: SOCKET_DEFAULT_PORT },
+    hislip: { enabled: true, source_port: HISLIP_DEFAULT_PORT, target_port: HISLIP_DEFAULT_PORT },
+    socket: { enabled: true, source_port: SOCKET_DEFAULT_PORT, target_port: SOCKET_DEFAULT_PORT },
   }
 }
 
-const form = reactive<{ source: EndpointConfig; target: EndpointConfig }>({
-  source: makeDefault('0.0.0.0'),
-  target: makeDefault('192.168.1.10'),
-})
+const form = reactive<MappingConfig>(makeDefault('0.0.0.0', '192.168.1.10'))
 
 const running = ref(false)
 const loading = ref(false)
@@ -96,7 +74,6 @@ const logs = ref<LogEntry[]>([])
 const logBox = ref<HTMLDivElement>()
 const formError = ref('')
 const logLevel = ref<LogLevel>('INFO')
-const settings = reactive<AppSettings>({ ...DEFAULT_SETTINGS })
 
 const LOG_LEVEL_OPTIONS: { value: LogLevel; label: string }[] = [
   { value: 'DEBUG', label: 'DEBUG' },
@@ -151,30 +128,25 @@ function isLogEntry(value: unknown): value is LogEntry {
   )
 }
 
-function isAppSettings(value: unknown): value is AppSettings {
+function isPortField(value: unknown): value is PortField {
   if (!value || typeof value !== 'object') return false
-  const v = value as Partial<AppSettings>
-  return typeof v.same_protocol_direct === 'boolean'
-}
-
-function applySettings(value: Partial<AppSettings>) {
-  if (typeof value.same_protocol_direct === 'boolean') {
-    settings.same_protocol_direct = value.same_protocol_direct
-  }
-}
-
-function isEndpointConfig(value: unknown): value is EndpointConfig {
-  if (!value || typeof value !== 'object') return false
-  const v = value as Partial<EndpointConfig>
+  const v = value as Partial<PortField>
   return (
-    typeof v.host === 'string' &&
+    typeof v.enabled === 'boolean' &&
+    typeof v.source_port === 'number' &&
+    typeof v.target_port === 'number'
+  )
+}
+
+function isMappingConfig(value: unknown): value is MappingConfig {
+  if (!value || typeof value !== 'object') return false
+  const v = value as Partial<MappingConfig>
+  return (
+    typeof v.source_host === 'string' &&
+    typeof v.target_host === 'string' &&
     typeof v.vxi11 === 'boolean' &&
-    !!v.hislip &&
-    typeof v.hislip.enabled === 'boolean' &&
-    typeof v.hislip.port === 'number' &&
-    !!v.socket &&
-    typeof v.socket.enabled === 'boolean' &&
-    typeof v.socket.port === 'number'
+    isPortField(v.hislip) &&
+    isPortField(v.socket)
   )
 }
 
@@ -183,30 +155,14 @@ function restoreForm() {
   if (!raw) return false
   try {
     const saved = JSON.parse(raw)
-    if (saved && isEndpointConfig(saved.source) && isEndpointConfig(saved.target)) {
-      Object.assign(form.source, saved.source)
-      Object.assign(form.target, saved.target)
+    if (isMappingConfig(saved)) {
+      Object.assign(form, saved)
       return true
     }
   } catch {
     // ignore malformed
   }
   return false
-}
-
-function restoreSettings() {
-  const raw = readStorageItem(STORAGE_KEYS.settings)
-  if (!raw) return
-  try {
-    const saved = JSON.parse(raw)
-    if (isAppSettings(saved)) applySettings(saved)
-  } catch {
-    // ignore malformed
-  }
-}
-
-function persistSettings() {
-  writeStorageItem(STORAGE_KEYS.settings, JSON.stringify(settings))
 }
 
 function restoreLogs() {
@@ -223,7 +179,7 @@ function restoreLogs() {
 }
 
 function persistForm() {
-  writeStorageItem(STORAGE_KEYS.form, JSON.stringify({ source: form.source, target: form.target }))
+  writeStorageItem(STORAGE_KEYS.form, JSON.stringify(form))
 }
 
 function persistLogs() {
@@ -284,36 +240,29 @@ function validatePort(label: string, value: unknown): string | null {
   return null
 }
 
-function validateEndpoint(label: string, cfg: EndpointConfig): string | null {
-  if (!cfg.host || !cfg.host.trim()) return `${label}: 主机 IP 不能为空`
-  const anyEnabled = cfg.vxi11 || cfg.hislip.enabled || cfg.socket.enabled
-  if (!anyEnabled) return `${label}: 至少需要勾选一个协议`
-  if (cfg.hislip.enabled) {
-    const e = validatePort(`${label} HiSLIP`, cfg.hislip.port)
-    if (e) return e
+function validateForm(): string | null {
+  if (!form.source_host || !form.source_host.trim()) return '映射设备: 主机 IP 不能为空'
+  if (!form.target_host || !form.target_host.trim()) return '目标设备: 主机 IP 不能为空'
+  const anyEnabled = form.vxi11 || form.hislip.enabled || form.socket.enabled
+  if (!anyEnabled) return '至少需要勾选一个协议'
+  if (form.hislip.enabled) {
+    return (
+      validatePort('映射 HiSLIP', form.hislip.source_port) ||
+      validatePort('目标 HiSLIP', form.hislip.target_port)
+    )
   }
-  if (cfg.socket.enabled) {
-    const e = validatePort(`${label} SOCKET`, cfg.socket.port)
-    if (e) return e
+  if (form.socket.enabled) {
+    return (
+      validatePort('映射 SOCKET', form.socket.source_port) ||
+      validatePort('目标 SOCKET', form.socket.target_port)
+    )
   }
   return null
 }
 
 restoreForm()
-restoreSettings()
 restoreLogs()
 watch(form, persistForm, { deep: true })
-
-async function onSettingChange() {
-  persistSettings()
-  const bridge = api()
-  if (!bridge) return
-  try {
-    await bridge.update_settings({ same_protocol_direct: settings.same_protocol_direct })
-  } catch {
-    // bridge errors are non-fatal — value is already persisted locally
-  }
-}
 
 async function onLogLevelChange(level: LogLevel) {
   logLevel.value = level
@@ -344,9 +293,7 @@ async function toggleMapping() {
     return
   }
 
-  const sourceErr = validateEndpoint('映射设备', form.source)
-  const targetErr = validateEndpoint('目标设备', form.target)
-  formError.value = sourceErr || targetErr || ''
+  formError.value = validateForm() || ''
   if (formError.value) {
     ElMessage.error(formError.value)
     return
@@ -354,7 +301,7 @@ async function toggleMapping() {
 
   loading.value = true
   try {
-    const res = await bridge.start_mapping(form.source, form.target)
+    const res = await bridge.start_mapping(form)
     if (!res.ok) {
       ElMessage.error(res.message || '启动失败')
       return
@@ -378,35 +325,23 @@ onMounted(async () => {
   if (status.log_level) {
     logLevel.value = status.log_level
   }
-  if (status.settings && isAppSettings(status.settings)) {
-    applySettings(status.settings)
-    persistSettings()
-  }
   if (status.running) {
     running.value = true
-    if (status.source) Object.assign(form.source, status.source)
-    if (status.target) Object.assign(form.target, status.target)
+    if (status.config && isMappingConfig(status.config)) Object.assign(form, status.config)
     return
   }
 
   // Pickle in the OS temp dir is the source of truth for last-applied
-  // inputs. Fall back to /get_default_endpoints when nothing is saved.
+  // inputs. Fall back to /get_default_config when nothing is saved.
   const persisted = await bridge.get_persisted_state()
   if (persisted.log_level) {
     logLevel.value = persisted.log_level
   }
-  if (persisted.settings && isAppSettings(persisted.settings)) {
-    applySettings(persisted.settings)
-    persistSettings()
-  }
-  if (persisted.source && isEndpointConfig(persisted.source)) {
-    Object.assign(form.source, persisted.source)
-  } else if (form.source.host === '0.0.0.0') {
-    const defaults = await bridge.get_default_endpoints()
-    Object.assign(form.source, defaults.source)
-  }
-  if (persisted.target && isEndpointConfig(persisted.target)) {
-    Object.assign(form.target, persisted.target)
+  if (persisted.config && isMappingConfig(persisted.config)) {
+    Object.assign(form, persisted.config)
+  } else if (form.source_host === '0.0.0.0') {
+    const defaults = await bridge.get_default_config()
+    if (isMappingConfig(defaults)) Object.assign(form, defaults)
   }
 })
 
@@ -420,44 +355,7 @@ onBeforeUnmount(() => {
   <div class="app-root">
     <header class="top-bar">
       <div class="top-bar-title">VISA 设备映射工具</div>
-      <el-dropdown trigger="click" :hide-on-click="false" placement="bottom-end">
-        <el-button text class="top-bar-trigger">
-          <el-icon class="top-bar-icon"><Setting /></el-icon>
-          <span>设置</span>
-          <el-icon class="el-icon--right"><ArrowDown /></el-icon>
-        </el-button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <div class="settings-row" @click.stop>
-              <span class="settings-label">同协议直连</span>
-              <el-tooltip placement="left" effect="dark" :show-after="120">
-                <template #content>
-                  <div class="settings-tooltip">
-                    <div>
-                      勾选后：客户端用什么协议（HiSLIP 或 SOCKET）连进来，
-                      只要远程设备也启用了同样的协议，就直接把 TCP
-                      字节流转过去，不再拆包/重组。
-                    </div>
-                    <div class="tooltip-block">
-                      · 延迟更低<br />
-                      · 厂商私有指令也能原样透传
-                    </div>
-                    <div>
-                      不勾选（默认）：始终走协议级解析后再转发，
-                      程序更可控，便于多客户端共享。
-                    </div>
-                  </div>
-                </template>
-                <el-icon class="settings-help"><QuestionFilled /></el-icon>
-              </el-tooltip>
-              <el-switch
-                v-model="settings.same_protocol_direct"
-                @change="onSettingChange"
-              />
-            </div>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
+      <el-tag size="small" effect="plain" round>直连转发</el-tag>
     </header>
 
     <main class="app-shell">
@@ -471,88 +369,46 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <div class="endpoint-grid" :class="{ disabled: running || loading }">
-        <section class="endpoint">
-          <div class="endpoint-title">映射设备 (本地)</div>
+      <div class="config-body" :class="{ disabled: running || loading }">
+        <div class="host-grid">
           <div class="row">
-            <label class="row-label">主机 IP</label>
+            <label class="row-label">映射设备 (本地)</label>
             <el-input
-              v-model="form.source.host"
+              v-model="form.source_host"
               placeholder="0.0.0.0 或本机 IP"
               :disabled="running || loading"
               clearable
             />
           </div>
           <div class="row">
-            <label class="row-label">支持协议</label>
-            <div class="proto-list">
-              <div class="proto-item">
-                <el-checkbox v-model="form.source.vxi11" :disabled="running || loading">
-                  VXI-11
-                </el-checkbox>
-                <span class="proto-hint">portmap 自动发现</span>
-              </div>
-              <div class="proto-item">
-                <el-checkbox v-model="form.source.hislip.enabled" :disabled="running || loading">
-                  HiSLIP
-                </el-checkbox>
-                <el-input-number
-                  v-if="form.source.hislip.enabled"
-                  v-model="form.source.hislip.port"
-                  :min="1"
-                  :max="65535"
-                  :step="1"
-                  :controls="false"
-                  :disabled="running || loading"
-                  class="port-input"
-                />
-              </div>
-              <div class="proto-item">
-                <el-checkbox v-model="form.source.socket.enabled" :disabled="running || loading">
-                  SOCKET
-                </el-checkbox>
-                <el-input-number
-                  v-if="form.source.socket.enabled"
-                  v-model="form.source.socket.port"
-                  :min="1"
-                  :max="65535"
-                  :step="1"
-                  :controls="false"
-                  :disabled="running || loading"
-                  class="port-input"
-                />
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="endpoint">
-          <div class="endpoint-title">目标设备 (远程)</div>
-          <div class="row">
-            <label class="row-label">主机 IP</label>
+            <label class="row-label">目标设备 (远程)</label>
             <el-input
-              v-model="form.target.host"
+              v-model="form.target_host"
               placeholder="例如 192.168.1.10"
               :disabled="running || loading"
               clearable
             />
           </div>
-          <div class="row">
-            <label class="row-label">支持协议</label>
-            <div class="proto-list">
-              <div class="proto-item">
-                <el-checkbox v-model="form.target.vxi11" :disabled="running || loading">
-                  VXI-11
-                </el-checkbox>
-                <span class="proto-hint">portmap 自动发现</span>
-              </div>
-              <div class="proto-item">
-                <el-checkbox v-model="form.target.hislip.enabled" :disabled="running || loading">
-                  HiSLIP
-                </el-checkbox>
+        </div>
+
+        <div class="proto-section">
+          <div class="proto-title">转发协议</div>
+          <div class="proto-list">
+            <div class="proto-item">
+              <el-checkbox v-model="form.vxi11" :disabled="running || loading">
+                VXI-11
+              </el-checkbox>
+              <span class="proto-hint">portmap (111) 自动发现 core/async 端口</span>
+            </div>
+
+            <div class="proto-item">
+              <el-checkbox v-model="form.hislip.enabled" :disabled="running || loading">
+                HiSLIP
+              </el-checkbox>
+              <template v-if="form.hislip.enabled">
+                <span class="port-label">本地</span>
                 <el-input-number
-                  v-if="form.target.hislip.enabled"
-                  v-model="form.target.hislip.port"
+                  v-model="form.hislip.source_port"
                   :min="1"
                   :max="65535"
                   :step="1"
@@ -560,14 +416,10 @@ onBeforeUnmount(() => {
                   :disabled="running || loading"
                   class="port-input"
                 />
-              </div>
-              <div class="proto-item">
-                <el-checkbox v-model="form.target.socket.enabled" :disabled="running || loading">
-                  SOCKET
-                </el-checkbox>
+                <span class="port-arrow">→</span>
+                <span class="port-label">目标</span>
                 <el-input-number
-                  v-if="form.target.socket.enabled"
-                  v-model="form.target.socket.port"
+                  v-model="form.hislip.target_port"
                   :min="1"
                   :max="65535"
                   :step="1"
@@ -575,10 +427,39 @@ onBeforeUnmount(() => {
                   :disabled="running || loading"
                   class="port-input"
                 />
-              </div>
+              </template>
+            </div>
+
+            <div class="proto-item">
+              <el-checkbox v-model="form.socket.enabled" :disabled="running || loading">
+                SOCKET
+              </el-checkbox>
+              <template v-if="form.socket.enabled">
+                <span class="port-label">本地</span>
+                <el-input-number
+                  v-model="form.socket.source_port"
+                  :min="1"
+                  :max="65535"
+                  :step="1"
+                  :controls="false"
+                  :disabled="running || loading"
+                  class="port-input"
+                />
+                <span class="port-arrow">→</span>
+                <span class="port-label">目标</span>
+                <el-input-number
+                  v-model="form.socket.target_port"
+                  :min="1"
+                  :max="65535"
+                  :step="1"
+                  :controls="false"
+                  :disabled="running || loading"
+                  class="port-input"
+                />
+              </template>
             </div>
           </div>
-        </section>
+        </div>
       </div>
 
       <div v-if="formError" class="form-error">{{ formError }}</div>
@@ -680,46 +561,6 @@ body,
   color: #303133;
 }
 
-.top-bar-trigger {
-  font-size: 14px;
-  color: #606266;
-}
-
-.top-bar-icon {
-  margin-right: 4px;
-}
-
-.settings-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 14px;
-  min-width: 240px;
-  cursor: default;
-}
-
-.settings-label {
-  flex: 1;
-  font-size: 14px;
-  color: #303133;
-}
-
-.settings-help {
-  color: #909399;
-  font-size: 15px;
-  cursor: help;
-}
-
-.settings-tooltip {
-  max-width: 260px;
-  line-height: 1.6;
-  font-size: 12px;
-}
-
-.tooltip-block {
-  margin: 6px 0;
-}
-
 .panel {
   border-radius: 8px;
 }
@@ -731,62 +572,66 @@ body,
   font-weight: 600;
 }
 
-.endpoint-grid {
+.config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.host-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 16px;
 }
 
 @media (max-width: 720px) {
-  .endpoint-grid {
+  .host-grid {
     grid-template-columns: 1fr;
   }
 }
 
-.endpoint {
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.row-label {
+  flex-shrink: 0;
+  width: 110px;
+  color: #606266;
+  font-size: 14px;
+  line-height: 32px;
+}
+
+.proto-section {
   border: 1px solid #e4e7ed;
   border-radius: 8px;
   padding: 12px 16px;
   background: #fafafa;
 }
 
-.endpoint-title {
+.proto-title {
   font-weight: 600;
   margin-bottom: 12px;
   color: #303133;
 }
 
-.row {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.row:last-child {
-  margin-bottom: 0;
-}
-
-.row-label {
-  flex-shrink: 0;
-  width: 76px;
-  color: #606266;
-  font-size: 14px;
-  line-height: 32px;
-}
-
 .proto-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  flex: 1;
+  gap: 8px;
 }
 
 .proto-item {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-height: 32px;
+}
+
+.proto-item :deep(.el-checkbox) {
+  width: 84px;
 }
 
 .proto-hint {
@@ -794,8 +639,17 @@ body,
   font-size: 12px;
 }
 
+.port-label {
+  color: #606266;
+  font-size: 13px;
+}
+
+.port-arrow {
+  color: #909399;
+}
+
 .port-input {
-  width: 110px;
+  width: 100px;
 }
 
 .form-error {
