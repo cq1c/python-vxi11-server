@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import webview
@@ -281,6 +282,14 @@ class _RoutedTargetClient(RelayClient):
                     pass
                 message = format_exception(exc)
                 errors.append(f'{_TRANSPORT_LABELS[addr.transport]} {addr.raw}: {message}')
+                # Full traceback at DEBUG so non-obvious failures (e.g. a
+                # struct.pack on a None port -> "required argument is not an
+                # integer") can be traced to their origin.
+                self._log(
+                    'DEBUG',
+                    f'目标 {_TRANSPORT_LABELS[addr.transport]} {addr.raw} 连接异常 '
+                    f'({type(exc).__name__}):\n{traceback.format_exc()}',
+                )
                 if index + 1 < len(self._route):
                     self._log(
                         'WARN',

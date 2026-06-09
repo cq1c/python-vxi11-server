@@ -262,9 +262,17 @@ class RawTCPClient(Client):
         Client.__init__(self, host, prog, vers, port)
         self.connect()
 
+    # Bound the TCP handshake so a filtered/unreachable host (common for
+    # public/WAN targets where portmap :111 is dropped) fails fast instead of
+    # blocking on the OS default connect timeout (minutes).
+    CONNECT_TIMEOUT = 10.0
+
     def connect(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.settimeout(self.CONNECT_TIMEOUT)
         self.sock.connect((self.host, self.port))
+        # Hand back a blocking socket; callers set their own per-call timeouts.
+        self.sock.settimeout(None)
 
     def close(self):
         self.sock.close()
