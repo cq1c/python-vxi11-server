@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class PortMapServer:
-    def __init__(self, host: str = '127.0.0.1', port: int = rpc.PMAP_PORT):
+    def __init__(self, host: str = '0.0.0.0', port: int = rpc.PMAP_PORT):
         self.host = host
         self.port = port
         self.mappings: Dict[Tuple[int, int, int], int] = {}

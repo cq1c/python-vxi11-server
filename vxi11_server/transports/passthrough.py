@@ -276,7 +276,7 @@ class Vxi11PassthroughSource:
         return port
 
     def start(self) -> None:
-        portmap_host = self._listen_host or '127.0.0.1'
+        portmap_host = self._listen_host or '0.0.0.0'
         self._portmap = PortMapServer(host=portmap_host)
         try:
             self._portmap.start()
@@ -345,7 +345,7 @@ class Vxi11PassthroughSource:
             )
 
     def stop(self) -> None:
-        portmap_host = self._listen_host or '127.0.0.1'
+        portmap_host = self._listen_host or '0.0.0.0'
         for label, prog, vers in self._VXI11_PROGRAMS:
             channel = self._channels.pop(label, None)
             if channel is None:
